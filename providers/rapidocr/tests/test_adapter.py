@@ -219,7 +219,8 @@ class TestRapidOcrAdapter(unittest.TestCase):
     def test_other_alphabets_are_not_taken_for_greek(self):
         for text, score, other, expected in (
                 ("νοημοσύνη", 0.94, 0.95, True), ("Δx = 5 μm", 0.9, 0.95, True), ("HOTEL", 0.99, 0.9, False),
-                ("ΝΑΙ", 0.99, 0.9, False), ("ΠριΒετ Μυρ", 0.76, 0.85, False), ("Lόδz zόt", 0.6, 0.58, False),
+                ("ΝΑΙ", 0.99, 0.9, False), ("Ζημίαι χρήσεις", 0.71, 0.79, True),
+                ("Bεvζlνη", 0.59, 0.71, False), ("ΠριΒετ Μυρ", 0.7, 0.85, False), ("Lόδz zόt", 0.6, 0.58, False),
                 ("", 0.0, 0.0, False)):
             with self.subTest(text):
                 self.assertEqual(adapter._reads_greek(text, score, other), expected)
@@ -228,6 +229,11 @@ class TestRapidOcrAdapter(unittest.TestCase):
         # The first word of each pair holds a letter of the other alphabet that looks the same.
         for mixed, clean in (("D\u03bfcker", "Docker"), ("\u0391\u0398H\u039d\u0391", "ΑΘΗΝΑ"), ("10kΩ", "10kΩ"), ("ΔT", "ΔT")):
             self.assertEqual(adapter._one_alphabet(mixed), clean)
+
+    def test_zeros_read_as_letters_are_put_back(self):
+        for read, meant in (("Ο1/Ο7/2Ο21", "01/07/2021"), ("(9995Ο6681)", "(999506681)"), ("1.ΟΟ5,5Ο", "1.005,5Ο"),
+                            ("1ο", "1ο"), ("21ο", "21ο"), ("Ο2", "Ο2"), ("ΟΤΕ", "ΟΤΕ"), ("Ο", "Ο")):
+            self.assertEqual(adapter._zeros(read), meant)
 
     def test_searchable_pdf_keeps_greek_accents(self):
         lines = ["Καλημέρα Ελλάδα", "ΰ ΐ Ώ ς 25 €"]

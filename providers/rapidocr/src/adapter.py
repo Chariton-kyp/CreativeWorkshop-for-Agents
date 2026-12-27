@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import re
 import tempfile
 from collections import Counter
 from difflib import SequenceMatcher
@@ -22,6 +23,10 @@ TO_GREEK = str.maketrans("ABEZHIKMNOPTYXo", "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο")
 SURE = 0.9
 # The Greek model scores above this on Greek, and below it on text in other alphabets.
 GREEK = 0.85
+# On worn print both models are unsure, and the one without Greek is the more confident in its mistakes.
+MARGIN = 0.1
+# A date, an amount or a code of digits, with the letter O allowed among them.
+NUMBER = re.compile(r"\W*[\dOoΟο]+(?:[./,:-][\dOoΟο]+)*\W*")
 
 _OCR = None
 
@@ -60,6 +65,13 @@ def _one_alphabet(word):
     return word
 
 
+def _zeros(word):
+    """A number with its zeros, which the Greek model can read as the letter O. 1ο, which means 1st, stays."""
+    if not NUMBER.fullmatch(word) or sum(c.isdigit() for c in word) < 2:
+        return word
+    return re.sub(r"[OoΟο](?=[OoΟο]*\d)", "0", word)
+
+
 def _reads_greek(text, score, other_score):
     """Whether the Greek model read Greek, and did not just force another alphabet into its own letters."""
     letters = [c for c in text if c.isalpha()]
@@ -67,7 +79,7 @@ def _reads_greek(text, score, other_score):
     # HOTEL can be spelled in either alphabet, so such letters alone do not make a line Greek.
     if all(ord(c) in TO_LATIN for c in greek):
         return False
-    return score >= GREEK or score > other_score and len(greek) > len(letters) / 2
+    return score >= GREEK or score > other_score - MARGIN and len(greek) > len(letters) / 2
 
 
 class _Reader:
@@ -91,7 +103,7 @@ class _Reader:
         results = []
         for (text, score), (greek, greek_score) in zip(self.default(lines)[0], self.greek(lines)[0]):
             if _reads_greek(greek, greek_score, score):
-                text, score = " ".join(map(_one_alphabet, greek.split(" "))), greek_score
+                text, score = " ".join(_zeros(_one_alphabet(word)) for word in greek.split(" ")), greek_score
             results.append((text, score))
         return results
 
