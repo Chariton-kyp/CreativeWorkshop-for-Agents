@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -189,6 +190,56 @@ class TestRapidOcrAdapter(unittest.TestCase):
             })
             with open(result["outputs"]["result"]["path"], encoding="utf-8") as f:
                 self.assertIn("HELLO", f.read().upper(), path)
+
+    @staticmethod
+    def _lines(lines, size=36):
+        # Helvetica as a file holds Greek, which the font Pillow brings along does not.
+        font = ImageFont.truetype(io.BytesIO(fitz.Font("helv").buffer), size)
+        im = Image.new("RGB", (900, 40 + 80 * len(lines)), "white")
+        for i, line in enumerate(lines):
+            ImageDraw.Draw(im).text((30, 25 + 80 * i), line, fill="black", font=font)
+        return im
+
+    def _read(self, im):
+        path = os.path.join(self.tmp.name, "lines.png")
+        im.save(path)
+        return [item["text"].strip() for item in adapter._run_ocr(path, 0.2)]
+
+    def test_greek_is_read_next_to_english(self):
+        lines = ["Καλημέρα Ελλάδα", "Good morning", "τεχνητή νοημοσύνη", "Σύνολο 1.250,40", "HOTEL MENU"]
+        self.assertEqual(self._read(self._lines(lines)), lines)
+
+    def test_upright_line_that_the_orientation_check_turns_over_is_read(self):
+        line = "Καλημέρα Ελλάδα"
+        engine = adapter._engine()
+        upside_down = lambda lines: ([im[::-1, ::-1] for im in lines], [["180", 1.0]] * len(lines), 0.0)  # noqa: E731
+        with mock.patch.object(engine, "text_cls", upside_down):
+            self.assertEqual(self._read(self._lines([line])), [line])
+
+    def test_other_alphabets_are_not_taken_for_greek(self):
+        for text, score, other, expected in (
+                ("νοημοσύνη", 0.94, 0.95, True), ("Δx = 5 μm", 0.9, 0.95, True), ("HOTEL", 0.99, 0.9, False),
+                ("ΝΑΙ", 0.99, 0.9, False), ("ΠριΒετ Μυρ", 0.76, 0.85, False), ("Lόδz zόt", 0.6, 0.58, False),
+                ("", 0.0, 0.0, False)):
+            with self.subTest(text):
+                self.assertEqual(adapter._reads_greek(text, score, other), expected)
+
+    def test_words_keep_to_one_alphabet(self):
+        # The first word of each pair holds a letter of the other alphabet that looks the same.
+        for mixed, clean in (("D\u03bfcker", "Docker"), ("\u0391\u0398H\u039d\u0391", "ΑΘΗΝΑ"), ("10kΩ", "10kΩ"), ("ΔT", "ΔT")):
+            self.assertEqual(adapter._one_alphabet(mixed), clean)
+
+    def test_searchable_pdf_keeps_greek_accents(self):
+        lines = ["Καλημέρα Ελλάδα", "ΰ ΐ Ώ ς 25 €"]
+        path = os.path.join(self.tmp.name, "greek.png")
+        self._lines(lines).save(path)
+        doc = fitz.open()
+        page = doc.new_page(width=450, height=100)
+        page.insert_image(page.rect, filename=path)
+        items = [{"text": t, "box": [[30, y], [600, y], [600, y + 40], [30, y + 40]]} for t, y in zip(lines, (20, 120))]
+        with mock.patch.object(adapter, "_run_ocr", return_value=items):
+            result, _ = self._searchable(doc)
+        self.assertEqual(result[0].get_text().split("\n")[:2], lines)
 
 
 if __name__ == "__main__":

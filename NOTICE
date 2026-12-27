@@ -34,6 +34,10 @@ converted by the kokoro-onnx project (MIT), the first time it is used. Both are 
 in this repository. It finds the sounds of words with espeak-ng, which is licensed GPL-3.0-or-later and runs only in
 that provider's own process.
 
+Text recognition (image.analyze.text and document.ocr.searchable-pdf) downloads PaddlePaddle's Greek PP-OCRv5 model
+(Apache-2.0), converted to ONNX by iText, the first time it is used. It is checked by SHA-256 and never stored in this
+repository.
+
 Test speech: conformance/fixtures/audio/speech.flac is an excerpt of President John F. Kennedy's
 inaugural address, January 20, 1961, a work of the United States government in the public domain.
 

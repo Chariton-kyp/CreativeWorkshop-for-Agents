@@ -1,7 +1,7 @@
 machine: rapidocr
 kind: provider
 implements: provider-protocol@1
-summary: Offline OCR engine (PP-OCRv4 ONNX) for extracting text from images and building searchable PDFs.
+summary: Offline OCR engine (PP-OCR ONNX, with Greek) for extracting text from images and building searchable PDFs.
 
 upstream:
   repo: https://github.com/RapidAI/RapidOCR
@@ -9,6 +9,10 @@ upstream:
   version: "1.4.4"
   license: Apache-2.0
   forms: [library, cli]
+  also:
+    - repo: https://github.com/PaddlePaddle/PaddleOCR
+      version: PP-OCRv5 mobile, Greek text recognition model
+      license: Apache-2.0
 integration: library
 
 runtime:
@@ -16,6 +20,13 @@ runtime:
   python: "3.12"
   requirements: requirements.txt
   network: none
+  files:       # the Greek model, converted to ONNX by iText, and its letters
+    - path: greek.onnx
+      url: https://huggingface.co/itextresearch/itext-el_PP-OCRv5_mobile_rec_infer/resolve/2da3e3810b2355d98054917310e9eb5b6e3acc89/inference.onnx
+      sha256: 8095e927816065be3f20c5a497f9a88b58badf02f6c1b82a576773673e23531d
+    - path: greek.yml
+      url: https://huggingface.co/itextresearch/itext-el_PP-OCRv5_mobile_rec_infer/resolve/2da3e3810b2355d98054917310e9eb5b6e3acc89/inference.yml
+      sha256: 17d85b2fe2d2f24cd4ab07bcbc33e0c126859b956ced36e281dc65e2d0c1f0bf
 entry: src/adapter.py
 fusable: false
 
@@ -23,7 +34,7 @@ bindings:
   - image.analyze.text@1
   - document.ocr.searchable-pdf@1
 
-version: 0.1.2
+version: 0.1.3
 status: experimental
 license: Apache-2.0
 maintainers: []

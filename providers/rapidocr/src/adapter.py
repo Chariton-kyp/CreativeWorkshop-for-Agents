@@ -1,7 +1,8 @@
-"""rapidocr provider: offline image OCR and searchable PDF generation using PP-OCRv4 ONNX."""
+"""rapidocr provider: offline image OCR and searchable PDF generation using PP-OCR ONNX models."""
 import json
 import os
 import sys
+import tempfile
 from collections import Counter
 from difflib import SequenceMatcher
 
@@ -9,6 +10,18 @@ import fitz
 import numpy as np
 from PIL import ExifTags, Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
+from rapidocr_onnxruntime.ch_ppocr_rec import TextRecognizer
+from rapidocr_onnxruntime.main import DEFAULT_CFG_PATH
+from rapidocr_onnxruntime.utils import read_yaml
+
+FILES = os.environ.get("CW_FILES_DIR") or os.path.join(sys.prefix, "files")
+# Greek letters that look the same as a Latin one.
+TO_LATIN = str.maketrans("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο", "ABEZHIKMNOPTYXo")
+TO_GREEK = str.maketrans("ABEZHIKMNOPTYXo", "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο")
+# Lines the right way up score above this. Lines turned upside down almost never do.
+SURE = 0.9
+# The Greek model scores above this on Greek, and below it on text in other alphabets.
+GREEK = 0.85
 
 _OCR = None
 
@@ -17,7 +30,70 @@ def _engine():
     global _OCR
     if _OCR is None:
         _OCR = RapidOCR()
+        _OCR.text_rec = _Reader(_OCR.text_rec, _greek_recognizer())
     return _OCR
+
+
+def _greek_recognizer():
+    letters = read_yaml(os.path.join(FILES, "greek.yml"))["PostProcess"]["character_dict"]
+    with tempfile.TemporaryDirectory() as tmp:
+        keys = os.path.join(tmp, "keys.txt")
+        with open(keys, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(map(str, letters)))
+        return TextRecognizer({**read_yaml(DEFAULT_CFG_PATH)["Rec"], "rec_keys_path": keys,
+                               "model_path": os.path.join(FILES, "greek.onnx")})
+
+
+def _is_greek(c):
+    return "\u0370" <= c <= "\u03ff" and c.isalpha()
+
+
+def _one_alphabet(word):
+    """Undo a Latin letter read inside a Greek word, or the other way round, when the two look the same."""
+    greek = [c for c in word if _is_greek(c)]
+    latin = [c for c in word if c.isascii() and c.isalpha()]
+    if greek and latin:
+        if len(greek) > len(latin) and all(ord(c) in TO_GREEK for c in latin):
+            return word.translate(TO_GREEK)
+        if all(ord(c) in TO_LATIN for c in greek):
+            return word.translate(TO_LATIN)
+    return word
+
+
+def _reads_greek(text, score, other_score):
+    """Whether the Greek model read Greek, and did not just force another alphabet into its own letters."""
+    letters = [c for c in text if c.isalpha()]
+    greek = [c for c in letters if _is_greek(c)]
+    # HOTEL can be spelled in either alphabet, so such letters alone do not make a line Greek.
+    if all(ord(c) in TO_LATIN for c in greek):
+        return False
+    return score >= GREEK or score > other_score and len(greek) > len(letters) / 2
+
+
+class _Reader:
+    """Reads every line with the engine's own model, which has no Greek, and with a Greek one, and keeps the better."""
+
+    def __init__(self, default, greek):
+        self.default, self.greek = default, greek
+
+    def __call__(self, lines, return_word_box=False):
+        lines = [lines] if isinstance(lines, np.ndarray) else lines
+        results = self._read(lines)
+        # The orientation check turns some upright lines, most of them Greek, upside down.
+        unsure = [i for i, (_, score) in enumerate(results) if score < SURE]
+        if unsure:
+            for i, turned in zip(unsure, self._read([lines[i][::-1, ::-1] for i in unsure])):
+                if turned[1] > results[i][1]:
+                    results[i] = turned
+        return results, 0.0
+
+    def _read(self, lines):
+        results = []
+        for (text, score), (greek, greek_score) in zip(self.default(lines)[0], self.greek(lines)[0]):
+            if _reads_greek(greek, greek_score, score):
+                text, score = " ".join(map(_one_alphabet, greek.split(" "))), greek_score
+            results.append((text, score))
+        return results
 
 
 def _load(path):
@@ -96,6 +172,17 @@ def _new_text(text, box, words):
     return parts
 
 
+def _font(page, text):
+    """A font for the invisible text that gives back the same letters when it is searched or copied."""
+    if all(ord(c) < 256 for c in text):
+        return "helv"
+    helvetica = fitz.Font("helv")   # as a file it also holds Greek, which the built-in font turns into dots
+    if all(helvetica.has_glyph(ord(c)) for c in text):
+        page.insert_font(fontname="greek", fontbuffer=helvetica.buffer)
+        return "greek"
+    return "china-s"
+
+
 def _is_upright(text, box):
     return len(text) > 2 and box.height > 1.5 * box.width
 
@@ -155,8 +242,7 @@ def invoke(params):
                             start * page.derotation_matrix,
                             text,
                             rotate=(page.rotation + (270 if upright else 0)) % 360,
-                            # Helvetica stores anything beyond Latin-1 as dots.
-                            fontname="helv" if all(ord(c) < 256 for c in text) else "china-s",
+                            fontname=_font(page, text),
                             fontsize=max(4.0, min(72.0, (box.width if upright else box_h) * 0.85)),
                             render_mode=3,
                         )
