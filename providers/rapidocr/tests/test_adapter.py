@@ -211,19 +211,35 @@ class TestRapidOcrAdapter(unittest.TestCase):
 
     def test_upright_line_that_the_orientation_check_turns_over_is_read(self):
         line = "Καλημέρα Ελλάδα"
-        engine = adapter._engine()
+        reader = adapter._engine().text_rec
         upside_down = lambda lines: ([im[::-1, ::-1] for im in lines], [["180", 1.0]] * len(lines), 0.0)  # noqa: E731
-        with mock.patch.object(engine, "text_cls", upside_down):
+        with mock.patch.object(reader, "orientation", mock.Mock(side_effect=upside_down, cls_thresh=0.9)):
             self.assertEqual(self._read(self._lines([line])), [line])
 
+    def test_line_that_was_not_turned_over_stays_as_it_is(self):
+        # Upside down these score higher, as XO and as Greek.
+        for word, size in (("OX", 24), ("vov", 36)):
+            self.assertEqual(self._read(self._lines([word], size)), [word])
+
+    def test_chinese_next_to_a_greek_letter_is_kept(self):
+        im = Image.new("RGB", (700, 200), "white")
+        font = ImageFont.truetype(io.BytesIO(fitz.Font("china-s").buffer), 30)
+        for i, line in enumerate(("电阻值为 10 kΩ", "波长 λ = 532 nm")):
+            ImageDraw.Draw(im).text((25, 30 + 80 * i), line, fill="black", font=font)
+        read = "".join(self._read(im))
+        for word in ("电阻值为", "波长"):
+            self.assertIn(word, read)
+
     def test_other_alphabets_are_not_taken_for_greek(self):
-        for text, score, other, expected in (
-                ("νοημοσύνη", 0.94, 0.95, True), ("Δx = 5 μm", 0.9, 0.95, True), ("HOTEL", 0.99, 0.9, False),
-                ("ΝΑΙ", 0.99, 0.9, False), ("Ζημίαι χρήσεις", 0.71, 0.79, True),
-                ("Bεvζlνη", 0.59, 0.71, False), ("ΠριΒετ Μυρ", 0.7, 0.85, False), ("Lόδz zόt", 0.6, 0.58, False),
-                ("", 0.0, 0.0, False)):
+        for text, score, other, other_score, expected in (
+                ("νοημοσύνη", 0.94, "vonμoouvn", 0.95, True), ("Δx = 5 μm", 0.9, "x = 5 um", 0.95, True),
+                ("Ζημίαι χρήσεις", 0.71, "Inuicl xpfoens", 0.79, True), ("λ = 5", 0.95, "入 = 5", 0.9, True),
+                ("HOTEL", 0.99, "HOTEL", 0.9, False), ("ΝΑΙ", 0.99, "NAI", 0.9, False),
+                ("1) 10 kΩ", 0.87, "电阻值为10kQ", 0.98, False), ("O est le caf Ω", 0.9, "Ou est le café Ω", 0.95, False),
+                ("Bεvζlνη", 0.59, "BevEivn", 0.71, False), ("ΠριΒετ Μυρ", 0.7, "pUBeT MUp", 0.85, False),
+                ("Lόδz zόt", 0.6, "todz", 0.58, False), ("", 0.0, "", 0.0, False)):
             with self.subTest(text):
-                self.assertEqual(adapter._reads_greek(text, score, other), expected)
+                self.assertEqual(adapter._reads_greek(text, score, other, other_score), expected)
 
     def test_words_keep_to_one_alphabet(self):
         # The first word of each pair holds a letter of the other alphabet that looks the same.
@@ -231,7 +247,7 @@ class TestRapidOcrAdapter(unittest.TestCase):
             self.assertEqual(adapter._one_alphabet(mixed), clean)
 
     def test_zeros_read_as_letters_are_put_back(self):
-        for read, meant in (("Ο1/Ο7/2Ο21", "01/07/2021"), ("(9995Ο6681)", "(999506681)"), ("1.ΟΟ5,5Ο", "1.005,5Ο"),
+        for read, meant in (("Ο1/Ο7/2Ο21", "01/07/2021"), ("(9995Ο6681)", "(999506681)"), ("1.ΟΟ5,5Ο", "1.005,50"),
                             ("1ο", "1ο"), ("21ο", "21ο"), ("Ο2", "Ο2"), ("ΟΤΕ", "ΟΤΕ"), ("Ο", "Ο")):
             self.assertEqual(adapter._zeros(read), meant)
 

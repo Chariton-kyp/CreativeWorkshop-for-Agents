@@ -19,9 +19,9 @@ FILES = os.environ.get("CW_FILES_DIR") or os.path.join(sys.prefix, "files")
 # Greek letters that look the same as a Latin one.
 TO_LATIN = str.maketrans("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο", "ABEZHIKMNOPTYXo")
 TO_GREEK = str.maketrans("ABEZHIKMNOPTYXo", "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο")
-# Lines the right way up score above this. Lines turned upside down almost never do.
+# A line that was turned over and scores below this is also read the other way up.
 SURE = 0.9
-# The Greek model scores above this on Greek, and below it on text in other alphabets.
+# The Greek model scores above this on clean Greek, and below it on Cyrillic and Polish.
 GREEK = 0.85
 # On worn print both models are unsure, and the one without Greek is the more confident in its mistakes.
 MARGIN = 0.1
@@ -35,7 +35,8 @@ def _engine():
     global _OCR
     if _OCR is None:
         _OCR = RapidOCR()
-        _OCR.text_rec = _Reader(_OCR.text_rec, _greek_recognizer())
+        reader = _Reader(_OCR.text_cls, _OCR.text_rec, _greek_recognizer())
+        _OCR.text_cls, _OCR.text_rec = reader.turn, reader
     return _OCR
 
 
@@ -69,15 +70,19 @@ def _zeros(word):
     """A number with its zeros, which the Greek model can read as the letter O. 1ο, which means 1st, stays."""
     if not NUMBER.fullmatch(word) or sum(c.isdigit() for c in word) < 2:
         return word
-    return re.sub(r"[OoΟο](?=[OoΟο]*\d)", "0", word)
+    return re.sub(r"[OoΟο](?=[OoΟο]*\d)|(?<=,\d)[OΟ](?!\w)", "0", word)
 
 
-def _reads_greek(text, score, other_score):
+def _reads_greek(text, score, other, other_score):
     """Whether the Greek model read Greek, and did not just force another alphabet into its own letters."""
     letters = [c for c in text if c.isalpha()]
     greek = [c for c in letters if _is_greek(c)]
     # HOTEL can be spelled in either alphabet, so such letters alone do not make a line Greek.
     if all(ord(c) in TO_LATIN for c in greek):
+        return False
+    # The Greek model leaves out Chinese and accented Latin. The other one can take a λ for 入.
+    lost = [c for c in other if c.isalpha() and not c.isascii() and not _is_greek(c) and c != "入"]
+    if len(lost) >= len(greek):
         return False
     return score >= GREEK or score > other_score - MARGIN and len(greek) > len(letters) / 2
 
@@ -85,14 +90,22 @@ def _reads_greek(text, score, other_score):
 class _Reader:
     """Reads every line with the engine's own model, which has no Greek, and with a Greek one, and keeps the better."""
 
-    def __init__(self, default, greek):
-        self.default, self.greek = default, greek
+    def __init__(self, orientation, default, greek):
+        self.orientation, self.default, self.greek = orientation, default, greek
+        self.turned = []
+
+    def turn(self, lines):
+        """The engine's orientation check, remembering which lines it turned over."""
+        lines, found, seconds = self.orientation(lines)
+        self.turned = ["180" in label and score > self.orientation.cls_thresh for label, score in found]
+        return lines, found, seconds
 
     def __call__(self, lines, return_word_box=False):
         lines = [lines] if isinstance(lines, np.ndarray) else lines
         results = self._read(lines)
         # The orientation check turns some upright lines, most of them Greek, upside down.
-        unsure = [i for i, (_, score) in enumerate(results) if score < SURE]
+        # Lines that it left alone are never turned here: WOW would become MOM.
+        unsure = [i for i, turned in enumerate(self.turned) if turned and results[i][1] < SURE]
         if unsure:
             for i, turned in zip(unsure, self._read([lines[i][::-1, ::-1] for i in unsure])):
                 if turned[1] > results[i][1]:
@@ -102,7 +115,7 @@ class _Reader:
     def _read(self, lines):
         results = []
         for (text, score), (greek, greek_score) in zip(self.default(lines)[0], self.greek(lines)[0]):
-            if _reads_greek(greek, greek_score, score):
+            if _reads_greek(greek, greek_score, text, score):
                 text, score = " ".join(_zeros(_one_alphabet(word)) for word in greek.split(" ")), greek_score
             results.append((text, score))
         return results
