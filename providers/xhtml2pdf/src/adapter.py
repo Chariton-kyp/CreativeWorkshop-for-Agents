@@ -1,5 +1,6 @@
 """xhtml2pdf provider: speaks provider-protocol@1 for HTML and CSS to PDF conversion."""
 import base64
+import functools
 import importlib.metadata
 import io
 import json
@@ -13,20 +14,57 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from PIL import Image
+from reportlab.lib.fonts import addMapping
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import textobject
-from xhtml2pdf import context, files, parser, pisa, tags, xhtml2pdf_reportlab
+from xhtml2pdf import context, files, parser, pisa, tags, util, xhtml2pdf_reportlab
 from xhtml2pdf.config.resources import ResourceAccessPolicy
 from xhtml2pdf.util import getSize
 
 logging.getLogger("xhtml2pdf").setLevel(logging.ERROR)
 
 PROVIDER = "xhtml2pdf"
+FILES = os.environ.get("CW_FILES_DIR") or os.path.join(sys.prefix, "files")
+
+# The built-in PDF fonts only hold Western European letters. Each has a twin with the same letter widths
+# that also draws Greek, Cyrillic, Vietnamese and the rest of Latin.
+TWINS = {"Helvetica": "Arimo", "Times": "Tinos", "Courier": "Cousine"}
 
 
 # xhtml2pdf selects its printed-page canvas internally. Limit the override to one build.
 _RENDER_LOCK = threading.RLock()
 _MARKED_CANVAS = xhtml2pdf_reportlab.MarkedCanvas
+
+
+@functools.lru_cache(maxsize=None)
+def _twin(name):
+    """Load the twin of a built-in font in its four styles, the first time a page needs it."""
+    for bold, italic, style in ((0, 0, "Regular"), (1, 0, "Bold"), (0, 1, "Italic"), (1, 1, "BoldItalic")):
+        font = TTFont(f"{name}-{style}", os.path.join(FILES, f"{name}-{style}.ttf"))
+        # Right-to-left text and loose accents need shaping. Without it they come out wrong, so they stay refused.
+        # Signs such as arrows are already drawn by the built-in symbol fonts and keep their look.
+        for char in map(chr, list(font.face.charToGlyph)):
+            if unicodedata.bidirectional(char) in ("R", "AL", "NSM") or not (char.isalpha() or char.isspace()) and any(
+                    util.font_has_glyph(symbols, char) for symbols in ("Symbol", "ZapfDingbats")):
+                del font.face.charToGlyph[ord(char)]
+        pdfmetrics.registerFont(font)
+        addMapping(name, bold, italic, font.fontName)
+    return name
+
+
+def _with_twin(split):
+    """Let the characters a built-in font lacks fall back to its twin. A page's own fonts keep their place."""
+    def by_coverage(self, frag):
+        text = getattr(frag, "text", None)
+        if isinstance(text, str) and not text.isascii():
+            families = getattr(frag, "fontFamilies", None) or [frag.fontName]
+            twin = next((TWINS[base] for base in (f.split("-")[0] for f in families) if base in TWINS), None)
+            if twin and any(not c.isspace() and not util.font_has_glyph(families[0], c) for c in text):
+                frag = frag.clone(fontFamilies=[*families, _twin(twin)])
+        return split(self, frag)
+
+    return by_coverage
 
 
 def _checked_canvas(missing):
@@ -223,7 +261,8 @@ def html_to_pdf(inp, s, out_dir):
     enc = str(s.get("encoding", "utf-8")).strip() or "utf-8"
     try:
         with open(inp, encoding=enc, errors="replace") as f:
-            html_text = f.read()
+            # Some apps store an accented letter as two characters. The fonts hold it as one.
+            html_text = unicodedata.normalize("NFC", f.read())
     except LookupError:  # would otherwise be reported as an unimplemented capability
         raise ValueError(f"unknown encoding {enc!r}, use a name such as utf-8, utf-16 or latin-1") from None
     out = os.path.join(out_dir, "document.pdf")
@@ -232,8 +271,10 @@ def html_to_pdf(inp, s, out_dir):
         staged = os.path.join(tmp, "document.pdf")
         with open(staged, "wb") as dst, _RENDER_LOCK:
             original = xhtml2pdf_reportlab.MarkedCanvas
+            split = context.pisaContext._byCoverage
             try:
                 xhtml2pdf_reportlab.MarkedCanvas = _checked_canvas(missing)
+                context.pisaContext._byCoverage = _with_twin(split)
                 context.getFile = _checked_files(unloaded)
                 parser.pisaTagSVG = _svg_tag(undrawn)
                 parser.pisaTagOBJECT = parser.pisaTagEMBED = _undrawn_tag(undrawn)
@@ -241,6 +282,7 @@ def html_to_pdf(inp, s, out_dir):
                 status = pisa.CreatePDF(html_text, dest=dst, encoding=enc, resource_policy=policy)
             finally:
                 xhtml2pdf_reportlab.MarkedCanvas = original
+                context.pisaContext._byCoverage = split
                 context.getFile = files.getFile
                 for name in ("pisaTagSVG", "pisaTagOBJECT", "pisaTagEMBED"):
                     vars(parser).pop(name, None)

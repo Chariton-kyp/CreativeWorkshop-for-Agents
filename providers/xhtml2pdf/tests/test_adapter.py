@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from pypdf import PdfReader
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import textobject
 from xhtml2pdf import reportlab_paragraph
 
@@ -75,7 +76,7 @@ class Xhtml2PdfTests(unittest.TestCase):
         with open(out, "wb") as f:
             f.write(b"previous PDF")
         with open(src, "w", encoding="utf-8") as f:
-            f.write(template % "price \u20b9")
+            f.write(template % "price \u6f22")
         with self.assertRaisesRegex(ValueError, "cannot draw"):
             adapter.html_to_pdf(src, {}, self.tmp)
         with open(out, "rb") as f:
@@ -89,9 +90,46 @@ class Xhtml2PdfTests(unittest.TestCase):
         self.assertIs(textobject.PDFTextObject._formatText, ORIGINAL_FORMAT)
 
     def test_characters_the_font_lacks_are_refused(self):
-        res = self.convert("<h1>\u20b9500</h1><p>Caf\u00e9 \u0141</p>")
-        self.assertIn("cannot draw these characters: '\u0141\u20b9'", res["error"]["message"])
+        res = self.convert("<h1>\u6f22500</h1><p>Caf\u00e9 \u5b57</p>")
+        self.assertIn("cannot draw these characters: '\u5b57\u6f22'", res["error"]["message"])
         self.assertIn("result", self.convert("<ul><li>Caf\u00e9 \u00a35 \u20ac9 \u2013 \u201cok\u201d\u2026 \u25a0 a\u202fb\u200b \u2764\ufe0f</li></ul>"))
+
+    def text(self, html):
+        res = self.convert(html)
+        self.assertIn("result", res, res.get("error"))
+        page = PdfReader(res["result"]["outputs"]["document"]["path"]).pages[0]
+        fonts = {str(f.get_object()["/BaseFont"]).split("+")[-1].lstrip("/") for f in page["/Resources"]["/Font"].values()}
+        return " ".join(page.extract_text().split()), fonts
+
+    def test_other_alphabets_are_drawn_in_every_style(self):
+        words = "\u039a\u03b1\u03bb\u03b7\u03bc\u03ad\u03c1\u03b1 \u0390 \u0141\u00f3d\u017a \u041f\u0440\u0438\u0432\u0435\u0442 Vi\u1ec7t \u20b95"
+        for family, twin in (("Helvetica", "Arimo"), ("Georgia, serif", "Tinos"), ("monospace", "Cousine"), ("Unknown", "Arimo")):
+            sample = words.replace("\u20b9", "") if twin == "Cousine" else words    # it has no rupee sign
+            for tag, style in (("span", "Regular"), ("b", "Bold"), ("i", "Italic"), ("b><i", "BoldItalic")):
+                with self.subTest(family=family, style=style):
+                    text, fonts = self.text(f"<p style='font-family:{family}'><{tag}>{sample}</p>")
+                    self.assertEqual(text, sample)
+                    self.assertIn(f"{twin}-{style}", fonts)
+
+    def test_fallback_font_is_only_used_when_needed(self):
+        _, fonts = self.text("<p>Caf\u00e9 \u00a35 \u20ac9 \u2013 \u201cok\u201d \u2192 \u2264 \u25a0 \u2764</p>")
+        self.assertFalse([f for f in fonts if f.startswith(("Arimo", "Tinos", "Cousine"))])
+
+    def test_fallback_font_keeps_the_letter_widths(self):
+        latin = "".join(map(chr, range(33, 127))) + "\u00e9\u00fc\u00df"
+        for base, twin in adapter.TWINS.items():
+            adapter._twin(twin)
+            own = {"Times": "Times-Roman"}.get(base, base)
+            for c in latin:
+                self.assertAlmostEqual(pdfmetrics.stringWidth(c, own, 1000), pdfmetrics.stringWidth(c, f"{twin}-Regular", 1000), delta=1.5)
+
+    def test_accents_stored_apart_are_joined(self):
+        self.assertEqual(self.text("<p>\u03b1\u0301 e\u0301</p>")[0], "\u03ac \u00e9")
+
+    def test_scripts_that_need_shaping_stay_refused(self):
+        for word in ("\u05e9\u05dc\u05d5\u05dd", "\u0633\u0644\u0627\u0645", "x\u0323\u0301"):
+            with self.subTest(word=word):
+                self.assertIn("cannot draw these characters", self.convert(f"<p>\u0141 {word}</p>")["error"]["message"])
 
     def test_embedded_font_is_used(self):
         with open(FONT, "rb") as f:
