@@ -121,10 +121,12 @@ class Xhtml2PdfTests(unittest.TestCase):
             adapter._twin(twin)
             own = {"Times": "Times-Roman"}.get(base, base)
             for c in latin:
-                self.assertAlmostEqual(pdfmetrics.stringWidth(c, own, 1000), pdfmetrics.stringWidth(c, f"{twin}-Regular", 1000), delta=1.5)
+                self.assertAlmostEqual(pdfmetrics.stringWidth(c, own, 1000), pdfmetrics.stringWidth(c, f"cw-{twin.lower()}-Regular", 1000), delta=1.5)
 
     def test_accents_stored_apart_are_joined(self):
         self.assertEqual(self.text("<p>\u03b1\u0301 e\u0301</p>")[0], "\u03ac \u00e9")
+        # A loose accent right after a tag must not swallow the tag and the text in it.
+        self.assertIn("cannot draw these characters", self.convert("<p>a <b>\u0338b</b></p>")["error"]["message"])
 
     def test_scripts_that_need_shaping_stay_refused(self):
         for word in ("\u05e9\u05dc\u05d5\u05dd", "\u0633\u0644\u0627\u0645", "x\u0323\u0301"):
@@ -138,6 +140,24 @@ class Xhtml2PdfTests(unittest.TestCase):
         self.assertIn("result", self.convert(style + "<p>Creative</p>"))
         res = self.convert(style + "<p>Caf\u00e9</p>")
         self.assertIn("cannot draw these characters: '\u00e9'", res["error"]["message"])
+
+    def test_page_font_without_the_letters_falls_back(self):
+        with open(FONT, "rb") as f:
+            font = base64.b64encode(f.read()).decode()
+        own = "<style>@font-face{font-family:%s;src:url(data:font/ttf;base64," + font + ")}</style><p style='font-family:%s'>%s</p>"
+        self.assertEqual(self.text(own % ("Own", "Own,sans-serif", "Creative \u03ce\u03c1\u03b1"))[0], "Creative \u03ce\u03c1\u03b1")
+        # A page font that shares its name with a fallback font leaves the next page alone.
+        pages = ["<p>\u03ce\u03c1\u03b1</p>", own % ("Arimo", "Arimo", "Creative"), "<p>\u03ce\u03c1\u03b1</p>"]
+        requests = []
+        for i, html in enumerate(pages):
+            path = os.path.join(self.tmp, f"{i}.html")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(html)
+            requests.append({"method": "invoke", "params": {
+                "capability": "document.convert.html-to-pdf@1", "settings": {},
+                "inputs": {"document": {"path": path, "format": "html"}}, "output_dir": self.tmp}})
+        for res in self.call(*requests):
+            self.assertIn("result", res, res.get("error"))
 
     def test_content_that_would_be_missing_stops_the_conversion(self):
         pages = {

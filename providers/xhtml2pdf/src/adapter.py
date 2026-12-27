@@ -40,8 +40,9 @@ _MARKED_CANVAS = xhtml2pdf_reportlab.MarkedCanvas
 @functools.lru_cache(maxsize=None)
 def _twin(name):
     """Load the twin of a built-in font in its four styles, the first time a page needs it."""
+    family = f"cw-{name.lower()}"    # a page can bring its own font under the plain name
     for bold, italic, style in ((0, 0, "Regular"), (1, 0, "Bold"), (0, 1, "Italic"), (1, 1, "BoldItalic")):
-        font = TTFont(f"{name}-{style}", os.path.join(FILES, f"{name}-{style}.ttf"))
+        font = TTFont(f"{family}-{style}", os.path.join(FILES, f"{name}-{style}.ttf"))
         # Right-to-left text and loose accents need shaping. Without it they come out wrong, so they stay refused.
         # Signs such as arrows are already drawn by the built-in symbol fonts and keep their look.
         for char in map(chr, list(font.face.charToGlyph)):
@@ -49,8 +50,8 @@ def _twin(name):
                     util.font_has_glyph(symbols, char) for symbols in ("Symbol", "ZapfDingbats")):
                 del font.face.charToGlyph[ord(char)]
         pdfmetrics.registerFont(font)
-        addMapping(name, bold, italic, font.fontName)
-    return name
+        addMapping(family, bold, italic, font.fontName)
+    return family
 
 
 def _with_twin(split):
@@ -58,9 +59,12 @@ def _with_twin(split):
     def by_coverage(self, frag):
         text = getattr(frag, "text", None)
         if isinstance(text, str) and not text.isascii():
+            # Some apps store an accented letter as two characters. The fonts hold it as one.
+            text = unicodedata.normalize("NFC", text)
+            frag = frag.clone(text=text)
             families = getattr(frag, "fontFamilies", None) or [frag.fontName]
             twin = next((TWINS[base] for base in (f.split("-")[0] for f in families) if base in TWINS), None)
-            if twin and any(not c.isspace() and not util.font_has_glyph(families[0], c) for c in text):
+            if twin and any(not c.isspace() and not util.font_has_glyph(frag.fontName, c) for c in text):
                 frag = frag.clone(fontFamilies=[*families, _twin(twin)])
         return split(self, frag)
 
@@ -261,8 +265,7 @@ def html_to_pdf(inp, s, out_dir):
     enc = str(s.get("encoding", "utf-8")).strip() or "utf-8"
     try:
         with open(inp, encoding=enc, errors="replace") as f:
-            # Some apps store an accented letter as two characters. The fonts hold it as one.
-            html_text = unicodedata.normalize("NFC", f.read())
+            html_text = f.read()
     except LookupError:  # would otherwise be reported as an unimplemented capability
         raise ValueError(f"unknown encoding {enc!r}, use a name such as utf-8, utf-16 or latin-1") from None
     out = os.path.join(out_dir, "document.pdf")
