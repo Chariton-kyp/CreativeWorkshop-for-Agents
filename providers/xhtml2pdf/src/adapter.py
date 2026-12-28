@@ -1,8 +1,10 @@
 """xhtml2pdf provider: speaks provider-protocol@1 for HTML and CSS to PDF conversion."""
 import base64
+import copy
 import functools
 import importlib.metadata
 import io
+import itertools
 import json
 import logging
 import os
@@ -14,10 +16,12 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from PIL import Image
-from reportlab.lib.fonts import addMapping
+from reportlab.graphics.shapes import String
+from reportlab.lib.fonts import addMapping, ps2tt, tt2ps
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import textobject
+from svglib.fonts import FontMap
 from xhtml2pdf import context, files, parser, pisa, tags, util, xhtml2pdf_reportlab
 from xhtml2pdf.config.resources import ResourceAccessPolicy
 from xhtml2pdf.util import getSize
@@ -28,8 +32,12 @@ PROVIDER = "xhtml2pdf"
 FILES = os.environ.get("CW_FILES_DIR") or os.path.join(sys.prefix, "files")
 
 # The built-in PDF fonts only hold Western European letters. Each has a twin with the same letter widths
-# that also draws Greek, Cyrillic, Vietnamese and the rest of Latin.
+# that also draws Greek, Cyrillic, Hebrew, Vietnamese and the rest of Latin.
 TWINS = {"Helvetica": "Arimo", "Times": "Tinos", "Courier": "Cousine"}
+# Draws what the twins lack: Arabic, Armenian, Georgian, check boxes and other signs.
+LAST = "DejaVuSans"
+# Regular, bold, italic, bold italic.
+STYLES = {"Arimo": ("-Regular", "-Bold", "-Italic", "-BoldItalic"), LAST: ("", "-Bold", "", "-Bold")}
 
 
 # xhtml2pdf selects its printed-page canvas internally. Limit the override to one build.
@@ -38,37 +46,135 @@ _MARKED_CANVAS = xhtml2pdf_reportlab.MarkedCanvas
 
 
 @functools.lru_cache(maxsize=None)
-def _twin(name):
-    """Load the twin of a built-in font in its four styles, the first time a page needs it."""
+def _load(name):
+    """Register a fallback font the first time a page needs it, and return its family name."""
     family = f"cw-{name.lower()}"    # a page can bring its own font under the plain name
-    for bold, italic, style in ((0, 0, "Regular"), (1, 0, "Bold"), (0, 1, "Italic"), (1, 1, "BoldItalic")):
-        font = TTFont(f"{family}-{style}", os.path.join(FILES, f"{name}-{style}.ttf"))
-        # Right-to-left text and loose accents need shaping. Without it they come out wrong, so they stay refused.
-        # Signs such as arrows are already drawn by the built-in symbol fonts and keep their look.
-        for char in map(chr, list(font.face.charToGlyph)):
-            if unicodedata.bidirectional(char) in ("R", "AL", "NSM") or not (char.isalpha() or char.isspace()) and any(
-                    util.font_has_glyph(symbols, char) for symbols in ("Symbol", "ZapfDingbats")):
-                del font.face.charToGlyph[ord(char)]
+    for i, style in enumerate(STYLES.get(name) or STYLES["Arimo"]):
+        font = TTFont(f"{family}-{i}", os.path.join(FILES, f"{name}{style}.ttf"))
+        for code in list(font.face.charToGlyph):
+            # Loose accents, and right-to-left scripts other than Hebrew and Arabic, need shaping that the
+            # renderer does not do. They would come out wrong, so they stay refused.
+            kind = unicodedata.bidirectional(chr(code))
+            if kind == "NSM" or kind in ("R", "AL") and not (
+                    0x590 <= code <= 0x6ff or 0x750 <= code <= 0x77f or 0xfb1d <= code <= 0xfefc):
+                del font.face.charToGlyph[code]
         pdfmetrics.registerFont(font)
-        addMapping(family, bold, italic, font.fontName)
+        addMapping(family, i & 1, i >> 1, font.fontName)
     return family
 
 
-def _with_twin(split):
-    """Let the characters a built-in font lacks fall back to its twin. A page's own fonts keep their place."""
+def _fallbacks(families):
+    """The fonts to try after these ones."""
+    twin = next((TWINS[base] for base in (f.split("-")[0] for f in families) if base in TWINS), None)
+    return [_load(twin), _load(LAST)] if twin else []
+
+
+def _draws(font, text):
+    return all(c.isspace() or util.font_has_glyph(font, c) for c in text)
+
+
+def _is_sign(char):
+    """Whether the renderer draws this itself with the built-in symbol fonts, such as an arrow."""
+    return not char.isalpha() and any(util.font_has_glyph(font, char) for font in ("Symbol", "ZapfDingbats"))
+
+
+def _with_fallbacks(split, missing):
+    """Let the characters a built-in font lacks fall back to another. A page's own fonts keep their place."""
     def by_coverage(self, frag):
         text = getattr(frag, "text", None)
-        if isinstance(text, str) and not text.isascii():
-            # Some apps store an accented letter as two characters. The fonts hold it as one.
-            text = unicodedata.normalize("NFC", text)
-            frag = frag.clone(text=text)
-            families = getattr(frag, "fontFamilies", None) or [frag.fontName]
-            twin = next((TWINS[base] for base in (f.split("-")[0] for f in families) if base in TWINS), None)
-            if twin and any(not c.isspace() and not util.font_has_glyph(frag.fontName, c) for c in text):
-                frag = frag.clone(fontFamilies=[*families, _twin(twin)])
-        return split(self, frag)
+        if not isinstance(text, str) or text.isascii():
+            return split(self, frag)
+        built_in = frag.fontName in pdfmetrics.standardFonts
+        keeps = [built_in and _is_sign(c) for c in text]
+        if _draws(frag.fontName, (c for c, keep in zip(text, keeps) if not keep)):
+            return split(self, frag)
+        families = getattr(frag, "fontFamilies", None) or [frag.fontName]
+        fallbacks = _fallbacks(families)
+        if fallbacks:
+            # The renderer would leave these vowel marks out without a word.
+            missing.update(c for c in text if unicodedata.bidirectional(c) == "NSM" and "\u0600" <= c <= "\u06ff")
+        parts = []
+        for keep, run in itertools.groupby(zip(text, keeps), key=lambda pair: pair[1]):
+            part = frag.clone(text="".join(c for c, _ in run))
+            parts += split(self, part if keep else part.clone(fontFamilies=[*families, *fallbacks]))
+        return parts
 
     return by_coverage
+
+
+def _font_for(font, text):
+    """The font to use for a whole text that is drawn in one font."""
+    if text.isascii() or font in pdfmetrics.standardFonts and all(_is_sign(c) or _draws(font, c) for c in text) or _draws(font, text):
+        return font
+    _, bold, italic = ps2tt(font)
+    known = [font] if font.split("-")[0] in TWINS else ["Helvetica"]
+    return next((name for name in (tt2ps(family, bold, italic) for family in _fallbacks(known)) if _draws(name, text)), font)
+
+
+def _contents_with_fallbacks(wrap):
+    """A table of contents writes each level in one font."""
+    def wrap_contents(self, width, height):
+        styles = self.levelStyles
+        self.levelStyles = list(styles)
+        for level in {entry[0] for entry in self._lastEntries}:
+            text = "".join(entry[1] for entry in self._lastEntries if entry[0] == level)
+            font = _font_for(styles[level].fontName, text)
+            if font != styles[level].fontName:
+                self.levelStyles[level] = copy.copy(styles[level])
+                self.levelStyles[level].fontName = font
+        return wrap(self, width, height)
+
+    return wrap_contents
+
+
+def _svg_with_fallbacks(convert):
+    """Labels are measured while a drawing is read, so one with other alphabets is read again in a font that has them."""
+    def labels(shape):
+        if isinstance(shape, String):
+            yield shape
+        for child in getattr(shape, "contents", ()):
+            yield from labels(child)
+
+    def read(source, **options):
+        drawing = convert(source, **options)
+        strings = list(labels(drawing)) if drawing else []
+        text = "".join(s.text for s in strings)
+        # Labels are drawn in the order they are written, which is wrong for these.
+        if any(unicodedata.bidirectional(c) in ("R", "AL") for c in text):
+            return drawing
+        if all(_font_for(s.fontName, s.text) == s.fontName for s in strings):
+            return drawing
+        find = FontMap.find_font
+        try:
+            FontMap.find_font = lambda *args, **kwargs: (_font_for(find(*args, **kwargs)[0], text), True)
+            source.seek(0)
+            return convert(source, **options)
+        finally:
+            FontMap.find_font = find
+
+    return read
+
+
+def _join_accents(prepare):
+    """Some apps store an accented letter as two characters. The fonts hold it as one."""
+    def join(document, *args, **kwargs):
+        nodes = [document]
+        while nodes:
+            node = nodes.pop()
+            nodes += node.childNodes
+            if node.nodeType != node.TEXT_NODE or node.parentNode.nodeName == "style":
+                continue
+            # An accent written as &#769; is a text of its own.
+            after = node.nextSibling
+            while after is not None and after.nodeType == node.TEXT_NODE and unicodedata.combining(after.data[:1] or " "):
+                node.data += after.data
+                after.data = ""
+                after = after.nextSibling
+            if any(map(unicodedata.combining, node.data)):
+                node.data = unicodedata.normalize("NFC", node.data)
+        return prepare(document, *args, **kwargs)
+
+    return join
 
 
 def _checked_canvas(missing):
@@ -82,6 +188,8 @@ def _checked_canvas(missing):
                 # Do not require a visible glyph for zero-width formatting or emoji presentation.
                 text = "".join(" " if unicodedata.category(c) == "Zs" else c for c in text
                                if unicodedata.category(c) != "Cf" and not "\ufe00" <= c <= "\ufe0f")
+            if font.fontName.startswith("cw-dejavusans"):    # Arabic letters that the renderer could not join
+                missing.update(c for c in text if "\u0620" <= c <= "\u077f" and c.isalpha())
             if font._dynamicFont:
                 missing.update(c for c in text if not font.face.charToGlyph.get(ord(c))
                                and unicodedata.category(c) not in ("Cc", "Cf"))
@@ -275,9 +383,13 @@ def html_to_pdf(inp, s, out_dir):
         with open(staged, "wb") as dst, _RENDER_LOCK:
             original = xhtml2pdf_reportlab.MarkedCanvas
             split = context.pisaContext._byCoverage
+            wrap, prepare, convert = xhtml2pdf_reportlab.PmlTableOfContents.wrap, parser.pisaPreLoop, xhtml2pdf_reportlab.svg2rlg
             try:
                 xhtml2pdf_reportlab.MarkedCanvas = _checked_canvas(missing)
-                context.pisaContext._byCoverage = _with_twin(split)
+                context.pisaContext._byCoverage = _with_fallbacks(split, missing)
+                xhtml2pdf_reportlab.PmlTableOfContents.wrap = _contents_with_fallbacks(wrap)
+                xhtml2pdf_reportlab.svg2rlg = _svg_with_fallbacks(convert)
+                parser.pisaPreLoop = _join_accents(prepare)
                 context.getFile = _checked_files(unloaded)
                 parser.pisaTagSVG = _svg_tag(undrawn)
                 parser.pisaTagOBJECT = parser.pisaTagEMBED = _undrawn_tag(undrawn)
@@ -286,6 +398,9 @@ def html_to_pdf(inp, s, out_dir):
             finally:
                 xhtml2pdf_reportlab.MarkedCanvas = original
                 context.pisaContext._byCoverage = split
+                xhtml2pdf_reportlab.PmlTableOfContents.wrap = wrap
+                xhtml2pdf_reportlab.svg2rlg = convert
+                parser.pisaPreLoop = prepare
                 context.getFile = files.getFile
                 for name in ("pisaTagSVG", "pisaTagOBJECT", "pisaTagEMBED"):
                     vars(parser).pop(name, None)
